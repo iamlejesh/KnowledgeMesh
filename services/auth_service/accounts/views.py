@@ -7,7 +7,8 @@ from rest_framework.permissions import IsAuthenticated
 from .models import Tenant, TenantMembership
 from rest_framework.permissions import IsAuthenticated
 from django.utils.text import slugify
-
+from rest_framework.permissions import IsAuthenticated
+from django.conf import settings
 class RegisterView(APIView):
 
     def post(self, request):
@@ -123,4 +124,34 @@ class MyTenantsView(APIView):
 
         return Response({
             "tenants": tenants
+        })
+
+class VerifyTenantMembershipView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        api_key = request.headers.get('X-Internal-API-Key')
+
+        if api_key != settings.INTERNAL_API_KEY:
+            return Response(
+                {'error': 'Invalid internal API key'},
+                status=status.HTTP_403_FORBIDDEN
+            )
+        tenant_id = request.data.get('tenant_id')
+
+        if not tenant_id:
+            return Response(
+                {'error': 'tenant_id is required'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        is_member = TenantMembership.objects.filter(
+            user=request.user,
+            tenant_id=tenant_id
+        ).exists()
+
+        return Response({
+            'tenant_id': tenant_id,
+            'user_id': request.user.id,
+            'is_member': is_member
         })
