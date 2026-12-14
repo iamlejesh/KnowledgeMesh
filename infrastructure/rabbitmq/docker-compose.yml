@@ -1,0 +1,17 @@
+
+services:
+  rabbitmq:
+    image: rabbitmq:4-management
+    container_name: knowledgemesh-rabbitmq
+    restart: unless-stopped
+    ports:
+      - "5673:5672"
+      - "15673:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: knowledgemesh
+      RABBITMQ_DEFAULT_PASS: km_rabbitmq_dev_2026
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+
+volumes:
+  rabbitmq_data:
