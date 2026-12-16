@@ -6,7 +6,9 @@ from rest_framework.parsers import MultiPartParser, FormParser
 import requests
 from django.conf import settings
 from .models import Document
-
+import os
+import requests
+from infrastructure.storage.supabase_storage import upload_file
 
 def verify_tenant_membership(request, tenant_id):
     try:
@@ -27,6 +29,7 @@ def verify_tenant_membership(request, tenant_id):
 
     except requests.RequestException:
         return False
+
 
 
 class DocumentUploadView(APIView):
@@ -58,17 +61,52 @@ class DocumentUploadView(APIView):
             file=uploaded_file
         )
 
+        storage_path = f"tenant_{tenant_id}/{document.id}/{document.file.name.split('/')[-1]}"
+
+        try:
+            document.file.open('rb')
+            upload_file(document.file, storage_path)
+            document.file.close()
+
+            response = requests.post(
+                f"{settings.INGESTION_SERVICE_URL}/api/ingestion/start/",
+                json={
+                    "storage_path": storage_path,
+                    "tenant_id": tenant_id,
+                    "document_id": document.id
+                },
+                headers={
+                    "X-Internal-API-Key": settings.INTERNAL_API_KEY
+                },
+                timeout=10
+            )
+
+            response.raise_for_status()
+            document.status = "processing"
+            document.save(update_fields=["status"])
+
+        except Exception as exc:
+            document.status = "failed"
+            document.save(update_fields=["status"])
+
+            return Response(
+                {
+                    "error": "Document uploaded but ingestion could not be started",
+                    "details": str(exc)
+                },
+                status=status.HTTP_502_BAD_GATEWAY
+            )
+
         return Response(
             {
-                "message": "Document uploaded successfully",
+                "message": "Document uploaded and ingestion queued",
                 "document_id": document.id,
                 "title": document.title,
                 "tenant_id": document.tenant_id,
-                "status": document.status
+                "status": "processing"
             },
             status=status.HTTP_201_CREATED
         )
-
 
 class DocumentListView(APIView):
 
@@ -146,3 +184,111 @@ class DocumentDeleteView(APIView):
             {"message": "Document deleted successfully"},
             status=status.HTTP_200_OK
         )
+
+class DocumentStatusUpdateView(APIView):
+
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request):
+
+        api_key = request.headers.get("X-Internal-API-Key")
+
+        if api_key != settings.INTERNAL_API_KEY:
+            return Response(
+                {"error": "Unauthorized"},
+                status=status.HTTP_401_UNAUTHORIZED
+            )
+
+        document_id = request.data.get("document_id")
+        tenant_id = request.data.get("tenant_id")
+        new_status = request.data.get("status")
+
+        if new_status not in ["completed", "failed"]:
+            return Response(
+                {"error": "Invalid status"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            document = Document.objects.get(
+                id=document_id,
+                tenant_id=tenant_id
+            )
+        except Document.DoesNotExist:
+            return Response(
+                {"error": "Document not found"},
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+        document.status = new_status
+        document.save(update_fields=["status"])
+
+        return Response({"message": "Document status updated"})
+
+
+class DocumentAskView(APIView):
+
+    def post(self, request):
+
+        tenant_id = request.data.get("tenant_id")
+        query = request.data.get("query")
+        top_k = request.data.get("top_k", 5)
+
+        if not tenant_id or not query:
+            return Response(
+                {"error": "Tenant ID and query are required"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        if not isinstance(query, str) or not query.strip():
+            return Response(
+                {"error": "Query cannot be empty"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            top_k = int(top_k)
+            if top_k < 1 or top_k > 20:
+                raise ValueError
+        except (ValueError, TypeError):
+            return Response(
+                {"error": "top_k must be between 1 and 20"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        if not verify_tenant_membership(request, tenant_id):
+            return Response(
+                {"error": "You are not a member of this tenant"},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
+        try:
+            response = requests.post(
+                f"{settings.INGESTION_SERVICE_URL}/api/ingestion/ask/",
+                json={
+                    "query": query,
+                    "tenant_id": tenant_id,
+                    "top_k": top_k
+                },
+                headers={
+                    "X-Internal-API-Key": settings.INTERNAL_API_KEY
+                },
+                timeout=60
+            )
+
+            response.raise_for_status()
+
+            return Response(
+                response.json(),
+                status=status.HTTP_200_OK
+            )
+
+        except requests.RequestException as exc:
+            return Response(
+                {
+                    "error": "Unable to generate answer",
+                    "details": str(exc)
+                },
+                status=status.HTTP_502_BAD_GATEWAY
+            )
