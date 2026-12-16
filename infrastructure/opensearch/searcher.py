@@ -1,7 +1,7 @@
 
 from infrastructure.opensearch.client import get_opensearch_client
 from infrastructure.opensearch.mappings import DOCUMENT_INDEX
-from opensearchpy.helpers import scan
+
 
 def semantic_search(query_embedding, tenant_id, top_k=5):
     client = get_opensearch_client()
@@ -16,9 +16,7 @@ def semantic_search(query_embedding, tenant_id, top_k=5):
                         "vector": query_embedding,
                         "k": top_k,
                         "filter": {
-                            "term": {
-                                "tenant_id": tenant_id
-                            }
+                            "term": {"tenant_id": tenant_id}
                         }
                     }
                 }
@@ -27,6 +25,7 @@ def semantic_search(query_embedding, tenant_id, top_k=5):
     )
 
     return response["hits"]["hits"]
+
 
 def keyword_search(query_text, tenant_id, top_k=5):
     client = get_opensearch_client()
@@ -38,18 +37,10 @@ def keyword_search(query_text, tenant_id, top_k=5):
             "query": {
                 "bool": {
                     "must": [
-                        {
-                            "match": {
-                                "content": query_text
-                            }
-                        }
+                        {"match": {"content": query_text}}
                     ],
                     "filter": [
-                        {
-                            "term": {
-                                "tenant_id": tenant_id
-                            }
-                        }
+                        {"term": {"tenant_id": tenant_id}}
                     ]
                 }
             }
@@ -58,45 +49,56 @@ def keyword_search(query_text, tenant_id, top_k=5):
 
     return response["hits"]["hits"]
 
-
 def hybrid_search(query_text, query_embedding, tenant_id, top_k=5):
-    client = get_opensearch_client()
+    candidate_k = top_k * 3
 
-    response = client.search(
-        index=DOCUMENT_INDEX,
-        body={
-            "size": top_k,
-            "query": {
-                "bool": {
-                    "filter": [
-                        {
-                            "term": {
-                                "tenant_id": tenant_id
-                            }
-                        }
-                    ],
-                    "should": [
-                        {
-                            "knn": {
-                                "embedding": {
-                                    "vector": query_embedding,
-                                    "k": top_k
-                                }
-                            }
-                        },
-                        {
-                            "match": {
-                                "content": {
-                                    "query": query_text,
-                                    "boost": 1.0
-                                }
-                            }
-                        }
-                    ],
-                    "minimum_should_match": 1
-                }
-            }
-        }
+    semantic_results = semantic_search(
+        query_embedding, tenant_id, candidate_k
     )
 
-    return response["hits"]["hits"]
+    keyword_results = keyword_search(
+        query_text, tenant_id, candidate_k
+    )
+
+    fused_results = {}
+    rrf_constant = 60
+
+    for results in (semantic_results, keyword_results):
+        for rank, hit in enumerate(results, start=1):
+            document_key = hit["_id"]
+
+            if document_key not in fused_results:
+                fused_results[document_key] = {
+                    **hit,
+                    "_rrf_score": 0.0,
+                }
+
+            fused_results[document_key]["_rrf_score"] += (
+                1 / (rrf_constant + rank)
+            )
+
+    ranked_results = sorted(
+        fused_results.values(),
+        key=lambda hit: hit["_rrf_score"],
+        reverse=True,
+    )
+
+    # Limit chunks from each document
+    final_results = []
+    document_counts = {}
+
+    for hit in ranked_results:
+        document_id = hit["_source"]["document_id"]
+
+        if document_counts.get(document_id, 0) >= 2:
+            continue
+
+        final_results.append(hit)
+        document_counts[document_id] = (
+            document_counts.get(document_id, 0) + 1
+        )
+
+        if len(final_results) >= top_k:
+            break
+
+    return final_results
