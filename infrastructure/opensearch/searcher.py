@@ -14,20 +14,19 @@ def semantic_search(query_embedding, tenant_id, top_k=5):
                 "knn": {
                     "embedding": {
                         "vector": query_embedding,
-                        "k": top_k
+                        "k": top_k,
+                        "filter": {
+                            "term": {
+                                "tenant_id": tenant_id
+                            }
+                        }
                     }
-                }
-            },
-            "post_filter": {
-                "term": {
-                    "tenant_id": tenant_id
                 }
             }
         }
     )
 
     return response["hits"]["hits"]
-
 
 def keyword_search(query_text, tenant_id, top_k=5):
     client = get_opensearch_client()

@@ -14,21 +14,20 @@ def get_supabase_client() -> Client:
 
     return create_client(url, secret_key)
 
-
-def upload_file(file_path: str, storage_path: str):
+def upload_file(uploaded_file, storage_path: str):
     client = get_supabase_client()
-
     bucket = os.getenv("S3_BUCKET_NAME")
 
-    with open(file_path, "rb") as file:
-        response = client.storage.from_(bucket).upload(
-            path=storage_path,
-            file=file,
-            file_options={"upsert": "true"}
-        )
+    uploaded_file.seek(0)
+    file_bytes = uploaded_file.read()
+
+    response = client.storage.from_(bucket).upload(
+        path=storage_path,
+        file=file_bytes,
+        file_options={"upsert": "true"}
+    )
 
     return response
-
 
 def download_file(storage_path: str, destination_path: str):
     client = get_supabase_client()

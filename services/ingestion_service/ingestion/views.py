@@ -1,0 +1,241 @@
+import json
+
+from django.http import JsonResponse
+from django.views.decorators.csrf import csrf_exempt
+from django.conf import settings
+from ingestion.services.tasks import ingest_document_task
+from infrastructure.embeddings.embedder import embedder
+from infrastructure.opensearch.searcher import semantic_search
+from infrastructure.opensearch.searcher import hybrid_search
+from infrastructure.llm.rag_service import answer_question
+
+
+@csrf_exempt
+def start_ingestion(request):
+    if request.method != "POST":
+        return JsonResponse(
+            {"error": "POST method required"},
+            status=405,
+        )
+    api_key = request.headers.get("X-Internal-API-Key")
+
+    if not api_key or api_key != settings.INTERNAL_API_KEY:
+        return JsonResponse(
+            {"error": "Unauthorized"},
+            status=401,
+        )
+
+    try:
+        data = json.loads(request.body)
+
+        storage_path = data["storage_path"]
+        tenant_id = data["tenant_id"]
+        document_id = data["document_id"]
+
+        task = ingest_document_task.delay(
+            storage_path,
+            tenant_id,
+            document_id,
+        )
+
+        return JsonResponse({
+            "message": "Ingestion queued successfully",
+            "task_id": task.id,
+            "document_id": document_id,
+            "status": "queued",
+        }, status=202)
+
+    except (KeyError, ValueError, json.JSONDecodeError):
+        return JsonResponse(
+            {"error": "Invalid request data"},
+            status=400,
+        )
+
+
+@csrf_exempt
+def search_documents(request):
+    if request.method != "POST":
+        return JsonResponse(
+            {"error": "POST method required"},
+            status=405,
+        )
+
+    api_key = request.headers.get("X-Internal-API-Key")
+
+    if not api_key or api_key != settings.INTERNAL_API_KEY:
+        return JsonResponse(
+            {"error": "Unauthorized"},
+            status=401,
+        )
+
+    try:
+        data = json.loads(request.body)
+
+        query_text = data["query"]
+        tenant_id = data["tenant_id"]
+        top_k = int(data.get("top_k", 5))
+
+        if not isinstance(query_text, str) or not query_text.strip():
+            return JsonResponse(
+                {"error": "Query cannot be empty"},
+                status=400,
+            )
+
+        if top_k < 1 or top_k > 20:
+            return JsonResponse(
+                {"error": "top_k must be between 1 and 20"},
+                status=400,
+            )
+
+        query_embedding = embedder.embed(query_text)[0].tolist()
+
+        results = semantic_search(
+            query_embedding=query_embedding,
+            tenant_id=tenant_id,
+            top_k=top_k,
+        )
+
+        return JsonResponse({
+            "query": query_text,
+            "tenant_id": tenant_id,
+            "total_results": len(results),
+            "results": [
+                {
+                    "document_id": hit["_source"]["document_id"],
+                    "chunk_id": hit["_source"]["chunk_id"],
+                    "content": hit["_source"]["content"],
+                    "score": hit["_score"],
+                }
+                for hit in results
+            ],
+        })
+
+    except (KeyError, ValueError, json.JSONDecodeError):
+        return JsonResponse(
+            {"error": "Invalid request data"},
+            status=400,
+        )
+
+
+
+@csrf_exempt
+def ask_documents(request):
+    if request.method != "POST":
+        return JsonResponse(
+            {"error": "POST method required"},
+            status=405,
+        )
+
+    api_key = request.headers.get("X-Internal-API-Key")
+
+    if not api_key or api_key != settings.INTERNAL_API_KEY:
+        return JsonResponse(
+            {"error": "Unauthorized"},
+            status=401,
+        )
+
+    try:
+        data = json.loads(request.body)
+
+        query = data["query"]
+        tenant_id = data["tenant_id"]
+        top_k = int(data.get("top_k", 5))
+
+        if not isinstance(query, str) or not query.strip():
+            return JsonResponse(
+                {"error": "Query cannot be empty"},
+                status=400,
+            )
+
+        if top_k < 1 or top_k > 20:
+            return JsonResponse(
+                {"error": "top_k must be between 1 and 20"},
+                status=400,
+            )
+
+        result = answer_question(
+            query=query,
+            tenant_id=tenant_id,
+            top_k=top_k,
+        )
+
+        return JsonResponse({
+            "query": query,
+            "tenant_id": tenant_id,
+            "answer": result["answer"],
+            "sources": result["sources"],
+        })
+
+    except (KeyError, ValueError, json.JSONDecodeError):
+        return JsonResponse(
+            {"error": "Invalid request data"},
+            status=400,
+        )
+
+
+
+@csrf_exempt
+def hybrid_search_documents(request):
+    if request.method != "POST":
+        return JsonResponse(
+            {"error": "POST method required"},
+            status=405,
+        )
+
+    api_key = request.headers.get("X-Internal-API-Key")
+
+    if not api_key or api_key != settings.INTERNAL_API_KEY:
+        return JsonResponse(
+            {"error": "Unauthorized"},
+            status=401,
+        )
+
+    try:
+        data = json.loads(request.body)
+
+        query_text = data["query"]
+        tenant_id = data["tenant_id"]
+        top_k = int(data.get("top_k", 5))
+
+        if not isinstance(query_text, str) or not query_text.strip():
+            return JsonResponse(
+                {"error": "Query cannot be empty"},
+                status=400,
+            )
+
+        if top_k < 1 or top_k > 20:
+            return JsonResponse(
+                {"error": "top_k must be between 1 and 20"},
+                status=400,
+            )
+
+        query_embedding = embedder.embed(query_text)[0].tolist()
+
+        results = hybrid_search(
+            query_text=query_text,
+            query_embedding=query_embedding,
+            tenant_id=tenant_id,
+            top_k=top_k,
+        )
+
+        return JsonResponse({
+            "query": query_text,
+            "tenant_id": tenant_id,
+            "total_results": len(results),
+            "search_type": "hybrid",
+            "results": [
+                {
+                    "document_id": hit["_source"]["document_id"],
+                    "chunk_id": hit["_source"]["chunk_id"],
+                    "content": hit["_source"]["content"],
+                    "score": hit["_score"],
+                }
+                for hit in results
+            ],
+        })
+
+    except (KeyError, ValueError, json.JSONDecodeError):
+        return JsonResponse(
+            {"error": "Invalid request data"},
+            status=400,
+        )
