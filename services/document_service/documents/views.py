@@ -279,10 +279,37 @@ class DocumentAskView(APIView):
 
             response.raise_for_status()
 
+                        
+            result = response.json()
+
+            from .models import Document
+
+            document_ids = [
+                source["document_id"]
+                for source in result.get("sources", [])
+            ]
+
+            documents = Document.objects.filter(
+                id__in=document_ids,
+                tenant_id=tenant_id
+            ).values("id", "title")
+
+            title_map = {
+                str(document["id"]): document["title"]
+                for document in documents
+            }
+
+            for source in result.get("sources", []):
+                source["document_title"] = title_map.get(
+                    str(source["document_id"]),
+                    "Unknown document"
+                )
+
             return Response(
-                response.json(),
+                result,
                 status=status.HTTP_200_OK
             )
+
 
         except requests.RequestException as exc:
             return Response(
