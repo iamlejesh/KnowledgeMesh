@@ -3,7 +3,27 @@ from infrastructure.opensearch.client import get_opensearch_client
 from infrastructure.opensearch.mappings import DOCUMENT_INDEX
 
 
-def semantic_search(query_embedding, tenant_id, top_k=5):
+def build_filters(tenant_id, document_ids=None):
+    filters = [
+        {"term": {"tenant_id": tenant_id}}
+    ]
+
+    if document_ids is not None:
+        filters.append({
+            "terms": {
+                "document_id": [str(doc_id) for doc_id in document_ids]
+            }
+        })
+
+    return filters
+
+
+def semantic_search(
+    query_embedding,
+    tenant_id,
+    top_k=5,
+    document_ids=None
+):
     client = get_opensearch_client()
 
     response = client.search(
@@ -16,7 +36,11 @@ def semantic_search(query_embedding, tenant_id, top_k=5):
                         "vector": query_embedding,
                         "k": top_k,
                         "filter": {
-                            "term": {"tenant_id": tenant_id}
+                            "bool": {
+                                "filter": build_filters(
+                                    tenant_id, document_ids
+                                )
+                            }
                         }
                     }
                 }
@@ -27,7 +51,12 @@ def semantic_search(query_embedding, tenant_id, top_k=5):
     return response["hits"]["hits"]
 
 
-def keyword_search(query_text, tenant_id, top_k=5):
+def keyword_search(
+    query_text,
+    tenant_id,
+    top_k=5,
+    document_ids=None
+):
     client = get_opensearch_client()
 
     response = client.search(
@@ -39,9 +68,9 @@ def keyword_search(query_text, tenant_id, top_k=5):
                     "must": [
                         {"match": {"content": query_text}}
                     ],
-                    "filter": [
-                        {"term": {"tenant_id": tenant_id}}
-                    ]
+                    "filter": build_filters(
+                        tenant_id, document_ids
+                    )
                 }
             }
         }
@@ -49,15 +78,28 @@ def keyword_search(query_text, tenant_id, top_k=5):
 
     return response["hits"]["hits"]
 
-def hybrid_search(query_text, query_embedding, tenant_id, top_k=5):
+
+def hybrid_search(
+    query_text,
+    query_embedding,
+    tenant_id,
+    top_k=5,
+    document_ids=None
+):
     candidate_k = top_k * 3
 
     semantic_results = semantic_search(
-        query_embedding, tenant_id, candidate_k
+        query_embedding,
+        tenant_id,
+        candidate_k,
+        document_ids
     )
 
     keyword_results = keyword_search(
-        query_text, tenant_id, candidate_k
+        query_text,
+        tenant_id,
+        candidate_k,
+        document_ids
     )
 
     fused_results = {}
@@ -83,7 +125,6 @@ def hybrid_search(query_text, query_embedding, tenant_id, top_k=5):
         reverse=True,
     )
 
-    # Limit chunks from each document
     final_results = []
     document_counts = {}
 

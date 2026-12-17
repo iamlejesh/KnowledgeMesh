@@ -4,7 +4,7 @@ from infrastructure.opensearch.searcher import hybrid_search
 from infrastructure.llm.groq_client import generate_answer
 
 
-def answer_question(query, tenant_id, top_k=5):
+def answer_question(query, tenant_id, top_k=5, document_ids=None):
     query_embedding = embedder.embed(query)[0].tolist()
 
     results = hybrid_search(
@@ -12,6 +12,7 @@ def answer_question(query, tenant_id, top_k=5):
         query_embedding=query_embedding,
         tenant_id=tenant_id,
         top_k=top_k,
+        document_ids=document_ids,
     )
 
     if not results:

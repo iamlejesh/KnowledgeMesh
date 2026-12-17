@@ -6,24 +6,23 @@ from rest_framework.parsers import MultiPartParser, FormParser
 import requests
 from django.conf import settings
 from .models import Document
-import os
-import requests
 from infrastructure.storage.supabase_storage import upload_file
+
 
 def verify_tenant_membership(request, tenant_id):
     try:
         response = requests.post(
             f"{settings.AUTH_SERVICE_URL}/api/auth/tenants/verify/",
-            json={'tenant_id': tenant_id},
+            json={"tenant_id": tenant_id},
             headers={
-                'Authorization': f'Bearer {request.auth}',
-                'X-Internal-API-Key': settings.INTERNAL_API_KEY
+                "Authorization": f"Bearer {request.auth}",
+                "X-Internal-API-Key": settings.INTERNAL_API_KEY
             },
             timeout=5
         )
 
         if response.status_code == 200:
-            return response.json().get('is_member', False)
+            return response.json().get("is_member", False)
 
         return False
 
@@ -31,16 +30,14 @@ def verify_tenant_membership(request, tenant_id):
         return False
 
 
-
 class DocumentUploadView(APIView):
 
     parser_classes = [MultiPartParser, FormParser]
 
     def post(self, request):
-
-        tenant_id = request.data.get('tenant_id')
-        title = request.data.get('title')
-        uploaded_file = request.FILES.get('file')
+        tenant_id = request.data.get("tenant_id")
+        title = request.data.get("title")
+        uploaded_file = request.FILES.get("file")
 
         if not tenant_id or not title or not uploaded_file:
             return Response(
@@ -50,7 +47,7 @@ class DocumentUploadView(APIView):
 
         if not verify_tenant_membership(request, tenant_id):
             return Response(
-                {'error': 'You are not a member of this tenant'},
+                {"error": "You are not a member of this tenant"},
                 status=status.HTTP_403_FORBIDDEN
             )
 
@@ -61,10 +58,13 @@ class DocumentUploadView(APIView):
             file=uploaded_file
         )
 
-        storage_path = f"tenant_{tenant_id}/{document.id}/{document.file.name.split('/')[-1]}"
+        storage_path = (
+            f"tenant_{tenant_id}/{document.id}/"
+            f"{document.file.name.split('/')[-1]}"
+        )
 
         try:
-            document.file.open('rb')
+            document.file.open("rb")
             upload_file(document.file, storage_path)
             document.file.close()
 
@@ -82,6 +82,7 @@ class DocumentUploadView(APIView):
             )
 
             response.raise_for_status()
+
             document.status = "processing"
             document.save(update_fields=["status"])
 
@@ -108,11 +109,11 @@ class DocumentUploadView(APIView):
             status=status.HTTP_201_CREATED
         )
 
+
 class DocumentListView(APIView):
 
     def get(self, request):
-
-        tenant_id = request.query_params.get('tenant_id')
+        tenant_id = request.query_params.get("tenant_id")
 
         if not tenant_id:
             return Response(
@@ -122,13 +123,11 @@ class DocumentListView(APIView):
 
         if not verify_tenant_membership(request, tenant_id):
             return Response(
-                {'error': 'You are not a member of this tenant'},
+                {"error": "You are not a member of this tenant"},
                 status=status.HTTP_403_FORBIDDEN
             )
 
-        documents = Document.objects.filter(
-            tenant_id=tenant_id
-        )
+        documents = Document.objects.filter(tenant_id=tenant_id)
 
         result = []
 
@@ -143,16 +142,13 @@ class DocumentListView(APIView):
                 "created_at": document.created_at
             })
 
-        return Response({
-            "documents": result
-        })
+        return Response({"documents": result})
 
 
 class DocumentDeleteView(APIView):
 
     def delete(self, request, document_id):
-
-        tenant_id = request.data.get('tenant_id')
+        tenant_id = request.data.get("tenant_id")
 
         if not tenant_id:
             return Response(
@@ -162,7 +158,7 @@ class DocumentDeleteView(APIView):
 
         if not verify_tenant_membership(request, tenant_id):
             return Response(
-                {'error': 'You are not a member of this tenant'},
+                {"error": "You are not a member of this tenant"},
                 status=status.HTTP_403_FORBIDDEN
             )
 
@@ -185,13 +181,13 @@ class DocumentDeleteView(APIView):
             status=status.HTTP_200_OK
         )
 
+
 class DocumentStatusUpdateView(APIView):
 
     authentication_classes = []
     permission_classes = []
 
     def post(self, request):
-
         api_key = request.headers.get("X-Internal-API-Key")
 
         if api_key != settings.INTERNAL_API_KEY:
@@ -230,10 +226,10 @@ class DocumentStatusUpdateView(APIView):
 class DocumentAskView(APIView):
 
     def post(self, request):
-
         tenant_id = request.data.get("tenant_id")
         query = request.data.get("query")
         top_k = request.data.get("top_k", 5)
+        document_ids = request.data.get("document_ids")
 
         if not tenant_id or not query:
             return Response(
@@ -263,14 +259,51 @@ class DocumentAskView(APIView):
                 status=status.HTTP_403_FORBIDDEN
             )
 
+        if document_ids is not None:
+            if (
+                not isinstance(document_ids, list)
+                or not document_ids
+                or any(
+                    isinstance(doc_id, bool)
+                    or not isinstance(doc_id, int)
+                    or doc_id <= 0
+                    for doc_id in document_ids
+                )
+            ):
+                return Response(
+                    {
+                        "error": "document_ids must be a non-empty list of positive integers"
+                    },
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            selected_documents = Document.objects.filter(
+                id__in=document_ids,
+                tenant_id=tenant_id,
+                status="completed"
+            )
+
+            if selected_documents.count() != len(set(document_ids)):
+                return Response(
+                    {
+                        "error": "One or more selected documents are unavailable or not completed"
+                    },
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
         try:
+            payload = {
+                "query": query,
+                "tenant_id": tenant_id,
+                "top_k": top_k
+            }
+
+            if document_ids is not None:
+                payload["document_ids"] = document_ids
+
             response = requests.post(
                 f"{settings.INGESTION_SERVICE_URL}/api/ingestion/ask/",
-                json={
-                    "query": query,
-                    "tenant_id": tenant_id,
-                    "top_k": top_k
-                },
+                json=payload,
                 headers={
                     "X-Internal-API-Key": settings.INTERNAL_API_KEY
                 },
@@ -279,18 +312,15 @@ class DocumentAskView(APIView):
 
             response.raise_for_status()
 
-                        
             result = response.json()
 
-            from .models import Document
-
-            document_ids = [
+            source_document_ids = [
                 source["document_id"]
                 for source in result.get("sources", [])
             ]
 
             documents = Document.objects.filter(
-                id__in=document_ids,
+                id__in=source_document_ids,
                 tenant_id=tenant_id
             ).values("id", "title")
 
@@ -305,11 +335,7 @@ class DocumentAskView(APIView):
                     "Unknown document"
                 )
 
-            return Response(
-                result,
-                status=status.HTTP_200_OK
-            )
-
+            return Response(result, status=status.HTTP_200_OK)
 
         except requests.RequestException as exc:
             return Response(

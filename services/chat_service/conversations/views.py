@@ -247,6 +247,7 @@ def send_message(request, conversation_id):
     tenant_id = request.data.get("tenant_id")
     query = request.data.get("query")
     top_k = request.data.get("top_k", 5)
+    document_ids = request.data.get("document_ids")
 
     if not tenant_id or not query:
         return Response(
@@ -262,13 +263,29 @@ def send_message(request, conversation_id):
 
     try:
         top_k = int(top_k)
-        if top_k < 1:
+        if top_k < 1 or top_k > 20:
             raise ValueError
     except (TypeError, ValueError):
         return Response(
-            {"error": "top_k must be a positive integer"},
+            {"error": "top_k must be between 1 and 20"},
             status=status.HTTP_400_BAD_REQUEST
         )
+
+    if document_ids is not None:
+        if (
+            not isinstance(document_ids, list)
+            or not document_ids
+            or any(
+                isinstance(doc_id, bool)
+                or not isinstance(doc_id, int)
+                or doc_id <= 0
+                for doc_id in document_ids
+            )
+        ):
+            return Response(
+                {"error": "document_ids must be a non-empty list of positive integers"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
 
     if not verify_tenant_membership(request, tenant_id):
         return Response(
@@ -294,14 +311,19 @@ def send_message(request, conversation_id):
         content=query.strip()
     )
 
+    payload = {
+        "tenant_id": tenant_id,
+        "query": query.strip(),
+        "top_k": top_k
+    }
+
+    if document_ids is not None:
+        payload["document_ids"] = document_ids
+
     try:
         rag_response = requests.post(
             f"{settings.DOCUMENT_SERVICE_URL}/api/documents/ask/",
-            json={
-                "tenant_id": tenant_id,
-                "query": query.strip(),
-                "top_k": top_k
-            },
+            json=payload,
             headers={
                 "Authorization": request.headers.get("Authorization")
             },
@@ -320,9 +342,26 @@ def send_message(request, conversation_id):
         if not isinstance(sources, list):
             sources = []
 
-    except (requests.RequestException, ValueError):
+    except requests.RequestException as exc:
         return Response(
-            {"error": "Unable to generate AI answer"},
+            {
+                "error": "Document Service request failed",
+                "details": str(exc),
+                "downstream_status": (
+                    exc.response.status_code
+                    if exc.response is not None else None
+                ),
+                "downstream_response": (
+                    exc.response.text
+                    if exc.response is not None else None
+                ),
+            },
+            status=status.HTTP_502_BAD_GATEWAY
+        )
+
+    except ValueError as exc:
+        return Response(
+            {"error": str(exc)},
             status=status.HTTP_502_BAD_GATEWAY
         )
 

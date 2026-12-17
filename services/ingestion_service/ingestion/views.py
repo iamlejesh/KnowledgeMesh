@@ -140,6 +140,7 @@ def ask_documents(request):
         query = data["query"]
         tenant_id = data["tenant_id"]
         top_k = int(data.get("top_k", 5))
+        document_ids = data.get("document_ids")
 
         if not isinstance(query, str) or not query.strip():
             return JsonResponse(
@@ -153,10 +154,27 @@ def ask_documents(request):
                 status=400,
             )
 
+        if document_ids is not None:
+            if (
+                not isinstance(document_ids, list)
+                or not document_ids
+                or any(
+                    isinstance(doc_id, bool)
+                    or not isinstance(doc_id, int)
+                    or doc_id <= 0
+                    for doc_id in document_ids
+                )
+            ):
+                return JsonResponse(
+                    {"error": "document_ids must be a non-empty list of positive integers"},
+                    status=400,
+                )
+
         result = answer_question(
             query=query,
             tenant_id=tenant_id,
             top_k=top_k,
+            document_ids=document_ids,
         )
 
         return JsonResponse({
@@ -171,8 +189,6 @@ def ask_documents(request):
             {"error": "Invalid request data"},
             status=400,
         )
-
-
 
 @csrf_exempt
 def hybrid_search_documents(request):
