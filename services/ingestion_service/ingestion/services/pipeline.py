@@ -38,3 +38,4 @@ def process_document(storage_path, tenant_id, document_id):
             "indexed_result": result,
             "status": "completed",
         }
+    
