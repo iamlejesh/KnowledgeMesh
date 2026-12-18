@@ -1,5 +1,6 @@
 import json
-
+from django.http import StreamingHttpResponse
+from infrastructure.llm.rag_service import answer_question_stream
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.conf import settings
@@ -191,6 +192,94 @@ def ask_documents(request):
             status=400,
         )
 
+
+@csrf_exempt
+def stream_ask_documents(request):
+    if request.method != "POST":
+        return JsonResponse(
+            {"error": "POST method required"},
+            status=405,
+        )
+
+    api_key = request.headers.get("X-Internal-API-Key")
+
+    if not api_key or api_key != settings.INTERNAL_API_KEY:
+        return JsonResponse(
+            {"error": "Unauthorized"},
+            status=401,
+        )
+
+    try:
+        data = json.loads(request.body)
+
+        query = data["query"]
+        tenant_id = data["tenant_id"]
+        top_k = int(data.get("top_k", 5))
+        document_ids = data.get("document_ids")
+        conversation_memory = data.get("conversation_memory", "")
+
+        if not isinstance(query, str) or not query.strip():
+            return JsonResponse(
+                {"error": "Query cannot be empty"},
+                status=400,
+            )
+
+        if top_k < 1 or top_k > 20:
+            return JsonResponse(
+                {"error": "top_k must be between 1 and 20"},
+                status=400,
+            )
+
+        if not isinstance(conversation_memory, str):
+            return JsonResponse(
+                {"error": "conversation_memory must be a string"},
+                status=400,
+            )
+
+        if document_ids is not None:
+            if (
+                not isinstance(document_ids, list)
+                or not document_ids
+                or any(
+                    isinstance(doc_id, bool)
+                    or not isinstance(doc_id, int)
+                    or doc_id <= 0
+                    for doc_id in document_ids
+                )
+            ):
+                return JsonResponse(
+                    {"error": "Invalid document_ids"},
+                    status=400,
+                )
+
+    except (KeyError, ValueError, json.JSONDecodeError):
+        return JsonResponse(
+            {"error": "Invalid request data"},
+            status=400,
+        )
+
+    def generate():
+        try:
+            for item in answer_question_stream(
+                query=query.strip(),
+                tenant_id=tenant_id,
+                top_k=top_k,
+                document_ids=document_ids,
+                conversation_memory=conversation_memory,
+            ):
+                yield f"data: {json.dumps(item)}\n\n"
+
+            yield f"data: {json.dumps({'done': True})}\n\n"
+
+        except Exception as error:
+            yield f"data: {json.dumps({'error': str(error)})}\n\n"
+
+    return StreamingHttpResponse(
+        generate(),
+        content_type="text/event-stream",
+    )
+
+
 @csrf_exempt
 def hybrid_search_documents(request):
     if request.method != "POST":
@@ -256,3 +345,4 @@ def hybrid_search_documents(request):
             {"error": "Invalid request data"},
             status=400,
         )
+    

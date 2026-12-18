@@ -1,19 +1,23 @@
 
 import requests
-
+from django.http import StreamingHttpResponse
 from django.conf import settings
 from rest_framework.decorators import (
     api_view,
     authentication_classes,
     permission_classes,
 )
+from django.shortcuts import get_object_or_404
+import json
 from rest_framework_simplejwt.authentication import JWTStatelessUserAuthentication
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework import status
 
-from infrastructure.llm.groq_client import generate_answer
-
+from infrastructure.llm.groq_client import (
+    generate_answer,
+    generate_answer_stream,
+)
 from .models import Conversation, Message
 from .memory_service import update_conversation_memory
 
@@ -489,3 +493,199 @@ Do not add unrelated introductions.
             "sources": assistant_message.sources
         }
     }, status=status.HTTP_200_OK)
+
+@api_view(["POST"])
+@authentication_classes([JWTStatelessUserAuthentication])
+@permission_classes([IsAuthenticated])
+def stream_message(request, conversation_id):
+    tenant_id = request.data.get("tenant_id")
+    query = request.data.get("query", "").strip()
+    mode = request.data.get("mode", "normal")
+    top_k = request.data.get("top_k", 5)
+    document_ids = request.data.get("document_ids")
+
+    if not tenant_id or not query:
+        return Response(
+            {"error": "Tenant ID and query are required"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    if mode not in ["normal", "document"]:
+        return Response(
+            {"error": "Invalid chat mode"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    if mode == "document":
+        try:
+            top_k = int(top_k)
+            if top_k < 1 or top_k > 20:
+                raise ValueError
+        except (TypeError, ValueError):
+            return Response(
+                {"error": "top_k must be between 1 and 20"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if document_ids is not None:
+            if (
+                not isinstance(document_ids, list)
+                or not document_ids
+                or any(
+                    isinstance(doc_id, bool)
+                    or not isinstance(doc_id, int)
+                    or doc_id <= 0
+                    for doc_id in document_ids
+                )
+            ):
+                return Response(
+                    {"error": "Invalid document_ids"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+    if not verify_tenant_membership(request, tenant_id):
+        return Response(
+            {"error": "You are not a member of this tenant"},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    conversation = get_object_or_404(
+        Conversation,
+        id=conversation_id,
+        tenant_id=tenant_id,
+        user_id=request.user.id,
+    )
+
+    user_message = Message.objects.create(
+        conversation=conversation,
+        role="user",
+        content=query,
+    )
+
+    def generate():
+        full_response = ""
+        sources = []
+
+        try:
+            if mode == "normal":
+                previous_messages = conversation.messages.exclude(
+                    id=user_message.id
+                ).order_by("-created_at")[:10]
+
+                conversation_history = [
+                    f"{message.role}: {message.content}"
+                    for message in reversed(previous_messages)
+                ]
+
+                conversation_history.append(f"user: {query}")
+
+                system_prompt = f"""
+You are a helpful general-purpose AI assistant.
+
+Previous conversation memory:
+{conversation.memory_summary or "No previous memory available."}
+
+Answer the user's latest question directly and accurately.
+Use previous conversation context when relevant.
+Do not invent information.
+Do not add unrelated introductions.
+"""
+
+                user_prompt = "\n\n".join(conversation_history)
+
+                for chunk in generate_answer_stream(
+                    system_prompt,
+                    user_prompt,
+                ):
+                    full_response += chunk
+                    yield f"data: {json.dumps({'chunk': chunk})}\n\n"
+
+            else:
+                payload = {
+                    "tenant_id": tenant_id,
+                    "query": query,
+                    "top_k": top_k,
+                    "conversation_memory": conversation.memory_summary or "",
+                }
+
+                if document_ids is not None:
+                    payload["document_ids"] = document_ids
+
+                with requests.post(
+                    f"{settings.DOCUMENT_SERVICE_URL}/api/documents/stream-ask/",
+                    json=payload,
+                    headers={
+                        "Authorization": request.headers.get("Authorization"),
+                    },
+                    stream=True,
+                    timeout=(5, 300),
+                ) as response:
+
+                    response.raise_for_status()
+
+                    for line in response.iter_lines():
+                        if not line:
+                            continue
+
+                        if isinstance(line, bytes):
+                            line = line.decode("utf-8")
+
+                        if not line.startswith("data:"):
+                            continue
+
+                        event = json.loads(line[5:].strip())
+
+                        if event.get("type") == "sources":
+                            sources = event.get("sources", [])
+
+                            yield f"data: {json.dumps({'sources': sources})}\n\n"
+
+                        elif event.get("type") == "chunk":
+                            chunk = event.get("content", "")
+                            full_response += chunk
+
+                            yield f"data: {json.dumps({'chunk': chunk})}\n\n"
+
+                        elif event.get("error"):
+                            raise RuntimeError(event["error"])
+
+            assistant_message = Message.objects.create(
+                conversation=conversation,
+                role="assistant",
+                content=full_response,
+                sources=sources,
+            )
+
+            try:
+                recent_messages = conversation.messages.order_by(
+                    "-created_at"
+                )[:20]
+
+                conversation_history = "\n".join(
+                    f"{message.role}: {message.content}"
+                    for message in reversed(recent_messages)
+                )
+
+                updated_memory = update_conversation_memory(
+                    conversation.memory_summary,
+                    conversation_history,
+                )
+
+                conversation.memory_summary = updated_memory
+
+                conversation.save(
+                    update_fields=["memory_summary", "updated_at"]
+                )
+
+            except Exception as memory_error:
+                print(f"Conversation memory update failed: {memory_error}")
+
+            yield f"data: {json.dumps({'done': True})}\n\n"
+
+        except Exception as error:
+            yield f"data: {json.dumps({'error': str(error)})}\n\n"
+
+    return StreamingHttpResponse(
+        generate(),
+        content_type="text/event-stream",
+    )

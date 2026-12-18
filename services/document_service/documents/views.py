@@ -4,10 +4,11 @@ from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.parsers import MultiPartParser, FormParser
 import requests
+import json
 from django.conf import settings
 from .models import Document
 from infrastructure.storage.supabase_storage import upload_file
-
+from django.http import StreamingHttpResponse
 
 def verify_tenant_membership(request, tenant_id):
     try:
@@ -355,3 +356,173 @@ class DocumentAskView(APIView):
                 },
                 status=status.HTTP_502_BAD_GATEWAY
             )
+
+
+
+class DocumentStreamAskView(APIView):
+
+    def post(self, request):
+        tenant_id = request.data.get("tenant_id")
+        query = request.data.get("query")
+        top_k = request.data.get("top_k", 5)
+        document_ids = request.data.get("document_ids")
+        conversation_memory = request.data.get(
+            "conversation_memory", ""
+        )
+
+        if not tenant_id or not query:
+            return Response(
+                {"error": "Tenant ID and query are required"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not isinstance(query, str) or not query.strip():
+            return Response(
+                {"error": "Query cannot be empty"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not isinstance(conversation_memory, str):
+            return Response(
+                {"error": "conversation_memory must be a string"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            top_k = int(top_k)
+
+            if top_k < 1 or top_k > 20:
+                raise ValueError
+
+        except (ValueError, TypeError):
+            return Response(
+                {"error": "top_k must be between 1 and 20"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not verify_tenant_membership(request, tenant_id):
+            return Response(
+                {"error": "You are not a member of this tenant"},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        if document_ids is not None:
+            if (
+                not isinstance(document_ids, list)
+                or not document_ids
+                or any(
+                    isinstance(doc_id, bool)
+                    or not isinstance(doc_id, int)
+                    or doc_id <= 0
+                    for doc_id in document_ids
+                )
+            ):
+                return Response(
+                    {"error": "Invalid document_ids"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            selected_documents = Document.objects.filter(
+                id__in=document_ids,
+                tenant_id=tenant_id,
+                status="completed",
+            )
+
+            if selected_documents.count() != len(set(document_ids)):
+                return Response(
+                    {
+                        "error": (
+                            "One or more selected documents are "
+                            "unavailable or not completed"
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        payload = {
+            "query": query.strip(),
+            "tenant_id": tenant_id,
+            "top_k": top_k,
+            "conversation_memory": conversation_memory,
+        }
+
+        if document_ids is not None:
+            payload["document_ids"] = document_ids
+
+        try:
+            upstream_response = requests.post(
+                f"{settings.INGESTION_SERVICE_URL}/api/ingestion/stream-ask/",
+                json=payload,
+                headers={
+                    "X-Internal-API-Key": settings.INTERNAL_API_KEY,
+                },
+                stream=True,
+                timeout=(5, 300),
+            )
+
+            upstream_response.raise_for_status()
+
+        except requests.RequestException as exc:
+            return Response(
+                {
+                    "error": "Ingestion Service streaming request failed",
+                    "details": str(exc),
+                },
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        def generate():
+            try:
+                for line in upstream_response.iter_lines(
+                    decode_unicode=True
+                ):
+                    if not line:
+                        continue
+
+                    if isinstance(line, bytes):
+                        line = line.decode("utf-8")
+
+                    if not line.startswith("data:"):
+                        continue
+
+                    raw_data = line[5:].strip()
+
+                    try:
+                        event = json.loads(raw_data)
+
+                        if event.get("type") == "sources":
+                            source_document_ids = [
+                                source["document_id"]
+                                for source in event.get("sources", [])
+                            ]
+
+                            documents = Document.objects.filter(
+                                id__in=source_document_ids,
+                                tenant_id=tenant_id,
+                            ).values("id", "title")
+
+                            title_map = {
+                                str(document["id"]): document["title"]
+                                for document in documents
+                            }
+
+                            for source in event.get("sources", []):
+                                source["document_title"] = title_map.get(
+                                    str(source["document_id"]),
+                                    "Unknown document",
+                                )
+
+                            raw_data = json.dumps(event)
+
+                    except (json.JSONDecodeError, KeyError, TypeError):
+                        pass
+
+                    yield f"data: {raw_data}\n\n"
+
+            finally:
+                upstream_response.close()
+
+        return StreamingHttpResponse(
+            generate(),
+            content_type="text/event-stream",
+        )
