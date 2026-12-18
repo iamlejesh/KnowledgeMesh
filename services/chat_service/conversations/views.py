@@ -12,6 +12,8 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework import status
 
+from infrastructure.llm.groq_client import generate_answer
+
 from .models import Conversation, Message
 
 
@@ -239,13 +241,14 @@ def add_message(request, conversation_id):
     }, status=status.HTTP_201_CREATED)
 
 
-# 5. SEND MESSAGE TO AI (RAG INTEGRATION)
+# 5. SEND MESSAGE TO AI (NORMAL CHAT + RAG)
 @api_view(["POST"])
 @authentication_classes([JWTStatelessUserAuthentication])
 @permission_classes([IsAuthenticated])
 def send_message(request, conversation_id):
     tenant_id = request.data.get("tenant_id")
     query = request.data.get("query")
+    mode = request.data.get("mode", "document")
     top_k = request.data.get("top_k", 5)
     document_ids = request.data.get("document_ids")
 
@@ -261,31 +264,38 @@ def send_message(request, conversation_id):
             status=status.HTTP_400_BAD_REQUEST
         )
 
-    try:
-        top_k = int(top_k)
-        if top_k < 1 or top_k > 20:
-            raise ValueError
-    except (TypeError, ValueError):
+    if mode not in ["normal", "document"]:
         return Response(
-            {"error": "top_k must be between 1 and 20"},
+            {"error": "mode must be either normal or document"},
             status=status.HTTP_400_BAD_REQUEST
         )
 
-    if document_ids is not None:
-        if (
-            not isinstance(document_ids, list)
-            or not document_ids
-            or any(
-                isinstance(doc_id, bool)
-                or not isinstance(doc_id, int)
-                or doc_id <= 0
-                for doc_id in document_ids
-            )
-        ):
+    if mode == "document":
+        try:
+            top_k = int(top_k)
+            if top_k < 1 or top_k > 20:
+                raise ValueError
+        except (TypeError, ValueError):
             return Response(
-                {"error": "document_ids must be a non-empty list of positive integers"},
+                {"error": "top_k must be between 1 and 20"},
                 status=status.HTTP_400_BAD_REQUEST
             )
+
+        if document_ids is not None:
+            if (
+                not isinstance(document_ids, list)
+                or not document_ids
+                or any(
+                    isinstance(doc_id, bool)
+                    or not isinstance(doc_id, int)
+                    or doc_id <= 0
+                    for doc_id in document_ids
+                )
+            ):
+                return Response(
+                    {"error": "document_ids must be a non-empty list of positive integers"},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
 
     if not verify_tenant_membership(request, tenant_id):
         return Response(
@@ -305,65 +315,124 @@ def send_message(request, conversation_id):
             status=status.HTTP_404_NOT_FOUND
         )
 
-    user_message = Message.objects.create(
-        conversation=conversation,
-        role="user",
-        content=query.strip()
-    )
+    # NORMAL CHAT MODE
+    if mode == "normal":
 
-    payload = {
-        "tenant_id": tenant_id,
-        "query": query.strip(),
-        "top_k": top_k
-    }
+        previous_messages = conversation.messages.order_by(
+            "created_at"
+        )[:10]
 
-    if document_ids is not None:
-        payload["document_ids"] = document_ids
+        conversation_history = []
 
-    try:
-        rag_response = requests.post(
-            f"{settings.DOCUMENT_SERVICE_URL}/api/documents/ask/",
-            json=payload,
-            headers={
-                "Authorization": request.headers.get("Authorization")
-            },
-            timeout=60
+        for message in previous_messages:
+            conversation_history.append(
+                f"{message.role}: {message.content}"
+            )
+
+        conversation_history.append(f"user: {query.strip()}")
+
+        system_prompt = (
+    "You are a helpful general-purpose AI assistant. "
+    "Answer the user's latest question directly and accurately. "
+    "Use previous conversation messages only when relevant. "
+    "Do not ask for personal background or experience unless "
+    "the user explicitly requests personalized advice. "
+    "Do not add unrelated introductions or disclaimers. "
+    "Keep answers clear, relevant, and well-structured. "
+    "You are in normal chat mode and do not have access "
+    "to uploaded documents."
+)
+
+        user_prompt = "\n\n".join(conversation_history)
+
+        user_message = Message.objects.create(
+            conversation=conversation,
+            role="user",
+            content=query.strip()
         )
 
-        rag_response.raise_for_status()
-        result = rag_response.json()
+        try:
+            answer = generate_answer(
+                system_prompt,
+                user_prompt
+            )
 
-        answer = result.get("answer")
-        sources = result.get("sources", [])
+            if not isinstance(answer, str) or not answer.strip():
+                raise ValueError("Invalid answer received from Groq")
 
-        if not isinstance(answer, str) or not answer:
-            raise ValueError("Invalid answer received")
-
-        if not isinstance(sources, list):
             sources = []
 
-    except requests.RequestException as exc:
-        return Response(
-            {
-                "error": "Document Service request failed",
-                "details": str(exc),
-                "downstream_status": (
-                    exc.response.status_code
-                    if exc.response is not None else None
-                ),
-                "downstream_response": (
-                    exc.response.text
-                    if exc.response is not None else None
-                ),
-            },
-            status=status.HTTP_502_BAD_GATEWAY
+        except Exception as exc:
+            return Response(
+                {
+                    "error": "Normal Chat generation failed",
+                    "details": str(exc)
+                },
+                status=status.HTTP_502_BAD_GATEWAY
+            )
+
+    # DOCUMENT CHAT MODE (EXISTING RAG)
+    else:
+
+        user_message = Message.objects.create(
+            conversation=conversation,
+            role="user",
+            content=query.strip()
         )
 
-    except ValueError as exc:
-        return Response(
-            {"error": str(exc)},
-            status=status.HTTP_502_BAD_GATEWAY
-        )
+        payload = {
+            "tenant_id": tenant_id,
+            "query": query.strip(),
+            "top_k": top_k
+        }
+
+        if document_ids is not None:
+            payload["document_ids"] = document_ids
+
+        try:
+            rag_response = requests.post(
+                f"{settings.DOCUMENT_SERVICE_URL}/api/documents/ask/",
+                json=payload,
+                headers={
+                    "Authorization": request.headers.get("Authorization")
+                },
+                timeout=60
+            )
+
+            rag_response.raise_for_status()
+            result = rag_response.json()
+
+            answer = result.get("answer")
+            sources = result.get("sources", [])
+
+            if not isinstance(answer, str) or not answer:
+                raise ValueError("Invalid answer received")
+
+            if not isinstance(sources, list):
+                sources = []
+
+        except requests.RequestException as exc:
+            return Response(
+                {
+                    "error": "Document Service request failed",
+                    "details": str(exc),
+                    "downstream_status": (
+                        exc.response.status_code
+                        if exc.response is not None else None
+                    ),
+                    "downstream_response": (
+                        exc.response.text
+                        if exc.response is not None else None
+                    ),
+                },
+                status=status.HTTP_502_BAD_GATEWAY
+            )
+
+        except ValueError as exc:
+            return Response(
+                {"error": str(exc)},
+                status=status.HTTP_502_BAD_GATEWAY
+            )
 
     assistant_message = Message.objects.create(
         conversation=conversation,
@@ -376,6 +445,7 @@ def send_message(request, conversation_id):
 
     return Response({
         "conversation_id": conversation.id,
+        "mode": mode,
         "user_message": {
             "id": user_message.id,
             "content": user_message.content
