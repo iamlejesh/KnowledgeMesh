@@ -230,6 +230,9 @@ class DocumentAskView(APIView):
         query = request.data.get("query")
         top_k = request.data.get("top_k", 5)
         document_ids = request.data.get("document_ids")
+        conversation_memory = request.data.get(
+            "conversation_memory", ""
+        )
 
         if not tenant_id or not query:
             return Response(
@@ -240,6 +243,12 @@ class DocumentAskView(APIView):
         if not isinstance(query, str) or not query.strip():
             return Response(
                 {"error": "Query cannot be empty"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        if not isinstance(conversation_memory, str):
+            return Response(
+                {"error": "conversation_memory must be a string"},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
@@ -295,7 +304,8 @@ class DocumentAskView(APIView):
             payload = {
                 "query": query,
                 "tenant_id": tenant_id,
-                "top_k": top_k
+                "top_k": top_k,
+                "conversation_memory": conversation_memory
             }
 
             if document_ids is not None:

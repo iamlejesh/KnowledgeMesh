@@ -15,6 +15,7 @@ from rest_framework import status
 from infrastructure.llm.groq_client import generate_answer
 
 from .models import Conversation, Message
+from .memory_service import update_conversation_memory
 
 
 # TENANT MEMBERSHIP VERIFICATION
@@ -273,8 +274,10 @@ def send_message(request, conversation_id):
     if mode == "document":
         try:
             top_k = int(top_k)
+
             if top_k < 1 or top_k > 20:
                 raise ValueError
+
         except (TypeError, ValueError):
             return Response(
                 {"error": "top_k must be between 1 and 20"},
@@ -293,7 +296,12 @@ def send_message(request, conversation_id):
                 )
             ):
                 return Response(
-                    {"error": "document_ids must be a non-empty list of positive integers"},
+                    {
+                        "error": (
+                            "document_ids must be a non-empty "
+                            "list of positive integers"
+                        )
+                    },
                     status=status.HTTP_400_BAD_REQUEST
                 )
 
@@ -331,17 +339,17 @@ def send_message(request, conversation_id):
 
         conversation_history.append(f"user: {query.strip()}")
 
-        system_prompt = (
-    "You are a helpful general-purpose AI assistant. "
-    "Answer the user's latest question directly and accurately. "
-    "Use previous conversation messages only when relevant. "
-    "Do not ask for personal background or experience unless "
-    "the user explicitly requests personalized advice. "
-    "Do not add unrelated introductions or disclaimers. "
-    "Keep answers clear, relevant, and well-structured. "
-    "You are in normal chat mode and do not have access "
-    "to uploaded documents."
-)
+        system_prompt = f"""
+You are a helpful general-purpose AI assistant.
+
+Previous conversation memory:
+{conversation.memory_summary or "No previous memory available."}
+
+Answer the user's latest question directly and accurately.
+Use previous conversation context when relevant.
+Do not invent information.
+Do not add unrelated introductions.
+"""
 
         user_prompt = "\n\n".join(conversation_history)
 
@@ -371,7 +379,7 @@ def send_message(request, conversation_id):
                 status=status.HTTP_502_BAD_GATEWAY
             )
 
-    # DOCUMENT CHAT MODE (EXISTING RAG)
+    # DOCUMENT CHAT MODE (RAG)
     else:
 
         user_message = Message.objects.create(
@@ -383,7 +391,8 @@ def send_message(request, conversation_id):
         payload = {
             "tenant_id": tenant_id,
             "query": query.strip(),
-            "top_k": top_k
+            "top_k": top_k,
+            "conversation_memory": conversation.memory_summary
         }
 
         if document_ids is not None:
@@ -434,6 +443,7 @@ def send_message(request, conversation_id):
                 status=status.HTTP_502_BAD_GATEWAY
             )
 
+    # SAVE ASSISTANT MESSAGE
     assistant_message = Message.objects.create(
         conversation=conversation,
         role="assistant",
@@ -441,7 +451,30 @@ def send_message(request, conversation_id):
         sources=sources
     )
 
-    conversation.save()
+    # UPDATE CONVERSATION MEMORY
+    try:
+        recent_messages = conversation.messages.order_by(
+            "-created_at"
+        )[:20]
+
+        conversation_history = "\n".join(
+            f"{message.role}: {message.content}"
+            for message in reversed(recent_messages)
+        )
+
+        updated_memory = update_conversation_memory(
+            conversation.memory_summary,
+            conversation_history
+        )
+
+        conversation.memory_summary = updated_memory
+
+        conversation.save(
+            update_fields=["memory_summary", "updated_at"]
+        )
+
+    except Exception as exc:
+        print(f"Conversation memory update failed: {exc}")
 
     return Response({
         "conversation_id": conversation.id,
