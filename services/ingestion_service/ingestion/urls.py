@@ -4,6 +4,7 @@ from ingestion.views import (
     search_documents,
     hybrid_search_documents,
     ask_documents,
+    stream_ask_documents
 )
 
 urlpatterns = [
@@ -11,4 +12,5 @@ urlpatterns = [
     path("search/", search_documents, name="search-documents"),
     path("hybrid-search/", hybrid_search_documents, name="hybrid-search"),
     path("ask/", ask_documents, name="ask-documents"),
+    path("stream-ask/", stream_ask_documents, name="stream-ask-documents"),
 ]

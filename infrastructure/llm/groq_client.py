@@ -24,3 +24,22 @@ def generate_answer(system_prompt, user_prompt):
     )
 
     return response.choices[0].message.content
+
+
+def generate_answer_stream(system_prompt, user_prompt):
+
+    response = client.chat.completions.create(
+        model=MODEL,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        temperature=0.2,
+        stream=True,
+    )
+
+    for chunk in response:
+        content = chunk.choices[0].delta.content
+
+        if content:
+            yield content
