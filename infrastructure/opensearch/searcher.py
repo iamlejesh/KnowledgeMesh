@@ -143,3 +143,42 @@ def hybrid_search(
             break
 
     return final_results
+
+def get_document_chunks(tenant_id, document_ids):
+    client = get_opensearch_client()
+
+    response = client.search(
+        index=DOCUMENT_INDEX,
+        scroll="2m",
+        body={
+            "size": 1000,
+            "query": {
+                "bool": {
+                    "filter": build_filters(tenant_id, document_ids)
+                }
+            },
+            "sort": [
+                {"document_id": "asc"},
+                {"metadata.chunk_index": "asc"}
+            ]
+        }
+    )
+
+    all_chunks = response["hits"]["hits"]
+    scroll_id = response.get("_scroll_id")
+
+    try:
+        while response["hits"]["hits"]:
+            response = client.scroll(
+                scroll_id=scroll_id,
+                scroll="2m"
+            )
+
+            scroll_id = response.get("_scroll_id", scroll_id)
+            all_chunks.extend(response["hits"]["hits"])
+
+    finally:
+        if scroll_id:
+            client.clear_scroll(scroll_id=scroll_id)
+
+    return all_chunks

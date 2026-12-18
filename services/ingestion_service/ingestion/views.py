@@ -9,7 +9,7 @@ from infrastructure.embeddings.embedder import embedder
 from infrastructure.opensearch.searcher import semantic_search
 from infrastructure.opensearch.searcher import hybrid_search
 from infrastructure.llm.rag_service import answer_question
-
+from infrastructure.llm.summarization_service import summarize_documents
 
 @csrf_exempt
 def start_ingestion(request):
@@ -346,3 +346,37 @@ def hybrid_search_documents(request):
             status=400,
         )
     
+@csrf_exempt
+def summarize_documents_view(request):
+    if request.method != "POST":
+        return JsonResponse(
+            {"error": "Only POST method is allowed."},
+            status=405,
+        )
+
+    if request.headers.get("X-Internal-API-Key") != settings.INTERNAL_API_KEY:
+        return JsonResponse({"error": "Unauthorized"}, status=401)
+
+    try:
+        data = json.loads(request.body)
+
+        tenant_id = data.get("tenant_id")
+        document_ids = data.get("document_ids")
+
+        if not tenant_id or not isinstance(document_ids, list) or not document_ids:
+            return JsonResponse(
+                {"error": "tenant_id and document_ids are required."},
+                status=400,
+            )
+
+        result = summarize_documents(tenant_id, document_ids)
+
+        return JsonResponse(result)
+
+    except (ValueError, TypeError):
+        return JsonResponse({"error": "Invalid request data."}, status=400)
+    except Exception:
+        return JsonResponse(
+            {"error": "Document summarization failed."},
+            status=500,
+        )
