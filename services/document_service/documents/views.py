@@ -31,6 +31,7 @@ def verify_tenant_membership(request, tenant_id):
         return False
 
 
+from pathlib import Path
 class DocumentUploadView(APIView):
 
     parser_classes = [MultiPartParser, FormParser]
@@ -44,6 +45,22 @@ class DocumentUploadView(APIView):
             return Response(
                 {"error": "Tenant ID, title and file are required"},
                 status=status.HTTP_400_BAD_REQUEST
+            )
+
+        allowed_extensions = {
+            ".pdf", ".docx", ".pptx", ".xlsx",
+            ".html", ".htm", ".txt",
+        }
+
+        file_extension = Path(uploaded_file.name).suffix.lower()
+
+        if file_extension not in allowed_extensions:
+            return Response(
+                {
+                    "error": "Unsupported file format.",
+                    "supported_formats": sorted(allowed_extensions),
+                },
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
         if not verify_tenant_membership(request, tenant_id):
