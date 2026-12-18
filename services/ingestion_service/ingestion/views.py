@@ -141,6 +141,7 @@ def ask_documents(request):
         tenant_id = data["tenant_id"]
         top_k = int(data.get("top_k", 5))
         document_ids = data.get("document_ids")
+        conversation_memory = data.get("conversation_memory", "")
 
         if not isinstance(query, str) or not query.strip():
             return JsonResponse(
@@ -174,7 +175,7 @@ def ask_documents(request):
             query=query,
             tenant_id=tenant_id,
             top_k=top_k,
-            document_ids=document_ids,
+            document_ids=document_ids,  conversation_memory=conversation_memory,
         )
 
         return JsonResponse({

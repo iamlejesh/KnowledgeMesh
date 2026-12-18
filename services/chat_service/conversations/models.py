@@ -11,6 +11,10 @@ class Conversation(models.Model):
         max_length=255,
         default="New Conversation"
     )
+    memory_summary = models.TextField(
+    blank=True,
+    default=""
+)
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
