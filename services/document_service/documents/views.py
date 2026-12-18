@@ -526,3 +526,57 @@ class DocumentStreamAskView(APIView):
             generate(),
             content_type="text/event-stream",
         )
+
+
+class DocumentSummarizeView(APIView):
+    def post(self, request):
+        tenant_id = request.data.get("tenant_id")
+        document_ids = request.data.get("document_ids")
+
+        if not tenant_id or not isinstance(document_ids, list) or not document_ids:
+            return Response(
+                {"error": "tenant_id and document_ids are required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not verify_tenant_membership(request, tenant_id):
+            return Response(
+                {"error": "You are not a member of this tenant."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        documents = Document.objects.filter(
+            id__in=document_ids,
+            tenant_id=tenant_id,
+            status="completed",
+        )
+
+        if documents.count() != len(set(document_ids)):
+            return Response(
+                {"error": "Some selected documents are unavailable or not completed."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            response = requests.post(
+                f"{settings.INGESTION_SERVICE_URL}/api/ingestion/summarize/",
+                json={
+                    "tenant_id": tenant_id,
+                    "document_ids": document_ids,
+                },
+                headers={
+                    "X-Internal-API-Key": settings.INTERNAL_API_KEY,
+                },
+                timeout=120,
+            )
+
+            return Response(
+                response.json(),
+                status=response.status_code,
+            )
+
+        except requests.RequestException:
+            return Response(
+                {"error": "Ingestion Service is unavailable."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
